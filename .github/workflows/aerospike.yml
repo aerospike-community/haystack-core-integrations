@@ -1,0 +1,140 @@
+name: Test / aerospike
+
+on:
+  schedule:
+    - cron: "0 0 * * *"
+  pull_request:
+    paths:
+      - "integrations/aerospike/**"
+      - "!integrations/aerospike/*.md"
+      - ".github/workflows/aerospike.yml"
+  push:
+    branches: [main]
+    paths:
+      - "integrations/aerospike/**"
+      - "!integrations/aerospike/*.md"
+      - ".github/workflows/aerospike.yml"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: integrations/aerospike
+
+concurrency:
+  group: aerospike-${{ github.head_ref || github.sha }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUNBUFFERED: "1"
+  HAYSTACK_TELEMETRY_ENABLED: "false"
+
+jobs:
+  isolated-checks:
+    name: Lint and syntax / Python ${{ matrix.python }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    env:
+      HATCH_PYTHON: python
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.11", "3.14"]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install Hatch without project dependencies
+        run: pipx install hatch==1.18.2
+      - name: Server- and SDK-independent validation
+        run: |
+          hatch --version
+          hatch run lint:check
+          hatch run lint:syntax
+      - name: Report dependency-backed PR gate
+        if: >-
+          github.event_name == 'pull_request' &&
+          (vars.AEROSPIKE_PR_WHEELHOUSE_URL == '' || vars.AEROSPIKE_PR_WHEELHOUSE_SHA256 == '')
+        run: |
+          echo "::warning::Aerospike PR unit tests/types are BLOCKED pending a validated wheelhouse; lint/syntax are not substitutes."
+          echo "Unit tests/types BLOCKED: maintainers must provision AEROSPIKE_PR_WHEELHOUSE_URL and AEROSPIKE_PR_WHEELHOUSE_SHA256. See integrations/aerospike/docs/design.md." >> "$GITHUB_STEP_SUMMARY"
+
+  pr-unit-types:
+    # No secrets, persistent runners, public SDK substitution, or untrusted build
+    # jobs. The optional bundle must contain the exact validated prerelease stack.
+    # Only Linux/3.12 has been validated; expand after compatible wheels are tested.
+    if: >-
+      github.event_name == 'pull_request' &&
+      vars.AEROSPIKE_PR_WHEELHOUSE_URL != '' &&
+      vars.AEROSPIKE_PR_WHEELHOUSE_SHA256 != ''
+    runs-on: ubuntu-latest
+    env:
+      HATCH_PYTHON: python
+      WHEELHOUSE_URL: ${{ vars.AEROSPIKE_PR_WHEELHOUSE_URL }}
+      WHEELHOUSE_SHA256: ${{ vars.AEROSPIKE_PR_WHEELHOUSE_SHA256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install Hatch
+        run: pipx install hatch==1.18.2
+      - name: Require the maintainer-validated wheelhouse
+        run: |
+          curl --fail --location --proto '=https' --proto-redir '=https' "$WHEELHOUSE_URL" -o "$RUNNER_TEMP/aerospike-wheelhouse.zip"
+          echo "$WHEELHOUSE_SHA256  $RUNNER_TEMP/aerospike-wheelhouse.zip" | sha256sum --check --strict
+          unzip -q "$RUNNER_TEMP/aerospike-wheelhouse.zip" -d "$RUNNER_TEMP/aerospike-wheelhouse"
+          hatch --version
+          hatch -e ci run uv pip install --no-deps --no-index --require-hashes --find-links "$RUNNER_TEMP/aerospike-wheelhouse" -r "$RUNNER_TEMP/aerospike-wheelhouse/requirements.lock"
+          hatch -e ci run uv pip install --no-deps -e .
+          hatch -e ci run uv pip check
+      - name: Server-independent unit tests and types
+        run: |
+          hatch -e ci run pytest -m "not integration" tests
+          hatch -e ci run mypy -p haystack_integrations.document_stores.aerospike -p haystack_integrations.components.retrievers.aerospike
+
+  provisioned:
+    # Published artifact compatibility is unverified. Operators must first provision
+    # Hatch, local editable clients/core, a skip-install hatch.toml, and a server.
+    # Never execute pull-request code on the persistent self-hosted infrastructure.
+    if: >-
+      github.event_name != 'pull_request' &&
+      vars.AEROSPIKE_CI_ENABLED == 'true' &&
+      contains(fromJSON(vars.AEROSPIKE_CI_RUNNER_LABELS || '[]'), 'self-hosted')
+    runs-on: ${{ fromJSON(vars.AEROSPIKE_CI_RUNNER_LABELS) }}
+    env:
+      AEROSPIKE_AUTH_USER: ${{ secrets.AEROSPIKE_AUTH_USER }}
+      AEROSPIKE_AUTH_PASSWORD: ${{ secrets.AEROSPIKE_AUTH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          clean: false
+      - name: Require provisioned environment
+        run: |
+          test -f hatch.toml
+          grep -Eq '^skip-install *= *true' hatch.toml
+          hatch --version
+          hatch -e test run python -c 'import importlib.metadata as m, json; d=json.loads(m.distribution("aerospike-sdk").read_text("direct_url.json")); assert d.get("dir_info", dict()).get("editable") and d["url"].startswith("file:"), "A provisioned local editable SDK is required"'
+      - name: Install only this integration
+        run: hatch -e test run uv pip install --no-deps -e .
+      - name: Unit tests
+        run: hatch -e test run pytest --cov=haystack_integrations -m "not integration" tests
+      - name: Lint and types
+        run: |
+          hatch run fmt-check
+          hatch run test:types
+      - name: Server tests on existing infrastructure
+        if: vars.AEROSPIKE_SERVER_TESTS_ENABLED == 'true'
+        env:
+          AEROSPIKE_REQUIRE_SERVER: "1"
+        run: hatch -e test run pytest --cov=haystack_integrations --cov-append -m integration tests
