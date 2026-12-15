@@ -19,6 +19,7 @@ class _WireProxy(ThreadingTCPServer):
         self.responses = []
         self.response_delay = 0
         self.drop_writes = False
+        self.write_requests = 0
         super().__init__(("127.0.0.1", 0), _Forward)
 
 
@@ -50,6 +51,8 @@ class _Forward(BaseRequestHandler):
                         if source is self.request:
                             self.server.frames.append(frame)
                             write = frame[1] == 3 and bool(frame[10] & 1)
+                            if write:
+                                self.server.write_requests += 1
                         else:
                             self.server.responses.append(frame)
                         del buffer[:size]

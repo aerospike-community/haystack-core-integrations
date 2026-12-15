@@ -212,13 +212,6 @@ def _chunks(entries: list[tuple[str, dict[str, Any]]]) -> list[list[tuple[str, d
     return chunks
 
 
-def _validate_top_k(top_k: int) -> None:
-    max_top_k = 1000
-    if isinstance(top_k, bool) or not isinstance(top_k, int) or not 1 <= top_k <= max_top_k:
-        msg = "top_k must be an integer between 1 and 1000."
-        raise ValueError(msg)
-
-
 def _validate_query_datetime(value: datetime) -> None:
     # A named zone's offset at a stored naive date need not equal its query-date
     # offset. A single numeric constant cannot implement that host behavior.

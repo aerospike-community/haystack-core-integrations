@@ -1,34 +1,30 @@
 # Local quickstart
 
-**Compatibility gate:** obtain a compatible released `aerospike-sdk` client and
-`aerospike/aerospike-server` edition with native VECTOR, distance expressions,
-read projection, native Top-K, **and durable deletion** before relying on these
-instructions. Published compatibility/minimum versions are not yet verified.
-The Python examples were executed in a compatible local, non-release Enterprise AP test
-environment, not against public artifacts. Community Edition support is
-unverified; missing features raise errors, without fallback.
+This quickstart uses Aerospike Server Enterprise 8.2.1.0. The integration
+requires `haystack-ai>=3.6.0` and `aerospike-sdk>=1.1.0`, and a server with
+native VECTOR, distance expressions, query operation projection, native Top-K,
+and durable deletion. Community Edition is not supported.
 
 ## Local test server
 
-From `integrations/aerospike/`, the following is an **illustrative**, unexecuted
-Docker command, not a verified public-image quickstart. Set `AEROSPIKE_IMAGE` to
-your compatible, locally available released image/edition. The default repository
-name does **not** assert that its ordinary public/CE image has the required
-capabilities. `--pull=never` prevents downloads; it does not verify compatibility.
+From `integrations/aerospike/`, start the validated Enterprise image:
 
 ```sh
-docker run -d --pull=never --name haystack-aerospike-quickstart --ulimit nofile=4096:4096 -p 127.0.0.1:3300:3000 -v "$PWD/tests/test_files/aerospike.conf:/etc/aerospike/aerospike.conf:ro" "${AEROSPIKE_IMAGE:-aerospike/aerospike-server}"
+docker run -d --name haystack-aerospike-quickstart \
+  --ulimit nofile=65536:65536 -p 127.0.0.1:3300:3000 \
+  -v "$PWD/tests/test_files/aerospike.conf:/etc/aerospike/aerospike.conf:ro" \
+  aerospike/aerospike-server-enterprise:8.2.1.0
 ```
 
 The supplied [test config](../tests/test_files/aerospike.conf) creates namespace
 `test`: file-backed AP, replication factor 1, a 1 GiB file inside the container,
 128 KiB max record size, namespace default TTL 60 seconds, and `nsup-period=1`.
 Store writes nevertheless explicitly never expire. It advertises
-`127.0.0.1:3300`; the command maps that endpoint and supplies the required 4096
-file-descriptor limit. The image must accept the mounted configuration and
-support those features. This isolated one-node setup is not a production
-deployment or a power-loss durability guarantee, and removing the container
-removes its data file.
+`127.0.0.1:3300`; the command maps that endpoint and leaves file descriptors
+available for server overhead beyond the 4096 protocol connections. This
+isolated one-node setup is not a production
+deployment and does not validate multi-node connectivity or power-loss
+durability. Removing the container removes its data file.
 
 Use a successful SDK operation to establish readiness, not just a startup sleep.
 If you want `aql`/`asadm` inspection, install compatible Aerospike tools separately;
@@ -37,9 +33,8 @@ they were **not bundled in the tested server image**.
 ## Minimal usage
 
 Use Python 3.11+ and a Hatch-managed environment with this integration and the
-compatible released client installed. Run all following commands from this
-integration directory. Dependency resolution alone is not capability validation;
-the release compatibility gate above must be satisfied first.
+released client installed. Run all following commands from this integration
+directory.
 
 The complete snippet below uses no embedder, model downloads, or provider keys.
 It creates an exclusive random set, writes two Documents, retrieves only the
@@ -105,6 +100,12 @@ construction does not authenticate. The store normally defaults to
 `localhost:3000`, not this test endpoint; namespace, set, and dimension are
 always required.
 
+For an existing cluster, set `host` and `port` to a reachable bootstrap seed.
+From where Haystack runs, verify that you can reach every discovered node at its
+advertised service address and port, not just the seed. If the cluster
+advertises reachable alternate service endpoints for that network, set
+`use_services_alternate=True`. See [connection configuration](design.md#configuration-and-ownership).
+
 For a TLS-enabled service, use its TLS port and supply a verified server name:
 
 ```python
@@ -115,7 +116,7 @@ store = AerospikeDocumentStore(
     host="db.example.com",
     port=4333,
     tls_name="db.example.com",
-    tls_ca_file="/certs/ca.pem",  # Omit to use system trust.
+    tls_ca_file="/certs/ca.pem",  # Omit to use the native client's bundled public roots.
 )
 # Connections and certificate loading remain lazy.
 ```

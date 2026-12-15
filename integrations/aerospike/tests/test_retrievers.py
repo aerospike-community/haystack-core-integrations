@@ -37,8 +37,7 @@ def test_live_wire_top_k_pushdown_and_header_count(live_wire):
     assert all(fields[47] == (2).to_bytes(4) for fields in ranked)
     assert all(fields[46].endswith(b"similarity") and 43 in fields for fields in ranked)
     assert _payload_records(proxy.responses) == 2
-    # Wire ORDER_BY(46) + TOP_K(47) + FILTER_EXP(43) are omitted by the
-    # SDK's rank-all fallback. A nominal build string alone proves none of this.
+    # The wire fields and payload count prove the server filters and ranks, returning only Top-K rows.
     frames.clear()
     proxy.responses.clear()
     assert store.count_documents() == 20

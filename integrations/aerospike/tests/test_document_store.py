@@ -8,17 +8,19 @@ import random
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import UTC, datetime
+from inspect import iscoroutinefunction
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from aerospike_sdk import (
+    AerospikeError,
+    BinDataType,
     DataSet,
     ErrorStrategy,
     Exp,
     Order,
-    OrderByType,
     RecordResult,
     RecordTooBigError,
     ResultCode,
@@ -86,9 +88,7 @@ def test_live_lossless_payload_overwrite_and_reopen(live_store_factory):
     assert store.write_documents([doc]) == 1
     raw = store._sync_session().get(DataSet.of(store.namespace, store.set_name).id(doc.id))
     assert raw.bins["embedding"].element_type == VectorElementType.FLOAT64
-    assert raw.bins["embedding"].numpy_value.tolist() == pytest.approx(
-        [value / math.hypot(*doc.embedding) for value in doc.embedding]
-    )
+    assert raw.bins["embedding"].value == pytest.approx([value / math.hypot(*doc.embedding) for value in doc.embedding])
     assert raw.bins["document"]["embedding"] == doc.embedding
     assert raw.ttl is None
     assert store.filter_documents() == [doc]
@@ -207,15 +207,17 @@ def test_live_invalid_mixed_input_is_validated_before_io(live_store):
 
 
 @pytest.mark.integration
-def test_live_lost_write_acknowledgement_reports_partial_in_doubt(live_wire):
+@pytest.mark.parametrize("policy", [DuplicatePolicy.FAIL, DuplicatePolicy.OVERWRITE])
+def test_live_lost_write_acknowledgement_reports_partial_in_doubt(live_wire, policy):
     store, proxy = live_wire
     store.warm_up()
     proxy.drop_writes = True
     try:
         with pytest.raises(DocumentStoreError) as error:
-            store.write_documents([Document(id="ack-lost", content="server committed")])
+            store.write_documents([Document(id="ack-lost", content="server committed")], policy=policy)
         assert error.value.__cause__ is not None
-        assert "in_doubt" in str(error.value) or "in doubt" in str(error.value).lower()
+        assert "in_doubt=True" in str(error.value)
+        assert proxy.write_requests == 1
     finally:
         proxy.drop_writes = False
     # A lost response must never be interpreted as rollback or safe replay.
@@ -223,7 +225,7 @@ def test_live_lost_write_acknowledgement_reports_partial_in_doubt(live_wire):
 
 
 @pytest.mark.integration
-def test_live_nested_depth_roundtrip_or_explicit_size_error(live_store):
+def test_live_nested_depth_roundtrip_or_server_rejection(live_store):
     previous = Document(id="depth", content="original")
     live_store.write_documents([previous])
     for depth in [16, 64, 128, 256]:
@@ -234,7 +236,10 @@ def test_live_nested_depth_roundtrip_or_explicit_size_error(live_store):
         try:
             live_store.write_documents([candidate], policy=DuplicatePolicy.OVERWRITE)
         except DocumentStoreError as error:
-            assert isinstance(error.__cause__, RecordTooBigError)
+            # Enterprise 8.2.1.0 reports an over-depth CDT as SERVER_ERROR, not RECORD_TOO_BIG.
+            assert isinstance(error.__cause__, AerospikeError)
+            assert error.__cause__.result_code in (ResultCode.SERVER_ERROR, ResultCode.RECORD_TOO_BIG)
+            assert "depth" in str(error) and "in_doubt=False" in str(error)
             assert live_store.filter_documents() == [previous]
             break
         else:
@@ -338,6 +343,32 @@ def test_live_connection_captures_credentials_before_function_fixtures(monkeypat
             next(factory)
 
 
+@pytest.mark.parametrize(
+    "failing_operations", [("filter_documents",), ("delete_documents",), ("close",), ("filter_documents", "close")]
+)
+def test_live_store_factory_completes_teardown_after_failure(failing_operations):
+    first = Mock(spec=AerospikeDocumentStore)
+    second = Mock(spec=AerospikeDocumentStore)
+    first.filter_documents.return_value = [Document(id="first")]
+    second.filter_documents.return_value = [Document(id="second")]
+    failures = tuple(RuntimeError(operation) for operation in failing_operations)
+    for operation, failure in zip(failing_operations, failures, strict=True):
+        getattr(first, operation).side_effect = failure
+
+    with patch.object(fixtures, "AerospikeDocumentStore", side_effect=[first, second]):
+        factory = fixtures.live_store_factory.__wrapped__({})
+        make = next(factory)
+        make()
+        make()
+    with pytest.raises(ExceptionGroup, match="Failed to clean up Aerospike test stores") as error:
+        next(factory)
+
+    assert error.value.exceptions == failures
+    first.close.assert_called_once_with()
+    second.delete_documents.assert_called_once_with(["second"])
+    second.close.assert_called_once_with()
+
+
 @pytest.mark.parametrize("mutual", [True, False])
 @pytest.mark.parametrize("definition_type", [store_module.SyncClusterDefinition, store_module.ClusterDefinition])
 def test_real_sdk_tls_policy_and_seed_identity(definition_type, tls_files, mutual):
@@ -362,7 +393,7 @@ def test_real_sdk_tls_policy_and_seed_identity(definition_type, tls_files, mutua
 
 
 @pytest.mark.parametrize("definition_type", [store_module.SyncClusterDefinition, store_module.ClusterDefinition])
-def test_tls_can_use_system_trust_without_a_ca_file(definition_type):
+def test_tls_can_use_bundled_public_roots_without_a_ca_file(definition_type):
     store = AerospikeDocumentStore(
         namespace="test",
         set_name="tls",
@@ -394,12 +425,9 @@ async def test_tls_warm_up_is_lazy_idempotent_and_symmetric(connections, tls_fil
         await restored.warm_up_async()
     for definition in connections:
         definition.return_value.connect.assert_called_once()
-        definition.return_value.with_tls_config_of.assert_called_once()
-        tls = definition.return_value.with_tls_config_of.return_value
-        tls.tls_name.assert_called_once_with("cluster.example")
-        tls.tls_name.return_value.ca_file.assert_called_once_with(str(cert))
-        tls.tls_name.return_value.client_cert_file.assert_called_once_with(str(cert))
-        tls.tls_name.return_value.client_cert_file.return_value.client_key_file.assert_called_once_with(str(key))
+        definition.return_value.with_tls_config.assert_called_once_with(
+            tls_name="cluster.example", ca_file=str(cert), client_cert_file=str(cert), client_key_file=str(key)
+        )
 
 
 @pytest.mark.parametrize(
@@ -440,7 +468,7 @@ async def test_invalid_credentials_fail_at_warm_up(document_store, connections, 
     monkeypatch.setenv(credential, value)
     for warm_up in (document_store.warm_up, document_store.warm_up_async):
         with pytest.raises(ValueError, match="both a nonempty"):
-            if asyncio.iscoroutinefunction(warm_up):
+            if iscoroutinefunction(warm_up):
                 await warm_up()
             else:
                 warm_up()
@@ -481,7 +509,9 @@ async def test_native_lifecycles_are_independent_and_reopen(document_store, conn
         assert settings.transactions.implicit_batch_write_transactions is False
         definition.return_value.with_native_credentials.assert_not_called()
         definition.return_value.using_services_alternate.assert_called_once_with(enabled=False)
-        definition.return_value.with_tls_config_of.assert_not_called()
+        definition.return_value.with_tls_config.assert_not_called()
+    for cluster in (sync_cluster, async_cluster):
+        cluster.create_session.assert_called_once_with(store_module._STORE_BEHAVIOR)
     assert document_store._session is sync_cluster.create_session.return_value
     assert document_store._session_async is async_cluster.create_session.return_value
     document_store.close()
@@ -523,6 +553,22 @@ async def test_failed_warm_up_cleans_up_and_can_retry(document_store, connection
     await document_store.warm_up_async()
     document_store.close()
     await document_store.close_async()
+
+
+async def test_incapable_cluster_is_closed_before_creating_a_session(document_store, connections):
+    sync_cluster, async_cluster = [definition.return_value.connect.return_value for definition in connections]
+    sync_cluster.supports_vector.return_value = False
+    async_cluster.supports_query_top_k.return_value = False
+    with pytest.raises(DocumentStoreError, match="native VECTOR"):
+        document_store.warm_up()
+    with pytest.raises(DocumentStoreError, match="native Top-K"):
+        await document_store.warm_up_async()
+    sync_cluster.close.assert_called_once()
+    async_cluster.close.assert_awaited_once()
+    for cluster in (sync_cluster, async_cluster):
+        cluster.create_session.assert_not_called()
+    assert document_store._cluster is document_store._cluster_async is None
+    assert document_store._session is document_store._session_async is None
 
 
 async def test_close_failure_keeps_resources_for_retry(document_store, connections):
@@ -590,24 +636,24 @@ async def operations(request, document_store, connections):
     else:
         document_store.warm_up()
     session = document_store._session_async if native_async else document_store._session
+    cluster = document_store._cluster_async if native_async else document_store._cluster
     builder = MagicMock()
     for method in (
         "put",
         "never_expire",
         "insert",
         "replace",
-        "respond_all_keys",
         "with_durable_delete",
         "with_no_bins",
         "where",
-        "with_hint",
         "bins",
-        "with_op_projection",
         "order_by",
         "top_k",
         "limit",
     ):
         getattr(builder, method).return_value = builder
+    projections = {name: Mock() for name in ("schema_version", "document", "similarity", "filter_error")}
+    builder.bin.side_effect = projections.__getitem__
     for method in ("insert", "replace", "delete", "query"):
         getattr(session, method).return_value = builder
     rows = []
@@ -617,10 +663,6 @@ async def operations(request, document_store, connections):
     stream.__iter__.side_effect = lambda: iter(rows)
     stream.__aiter__.return_value = rows
     builder.execute = AsyncMock(return_value=stream) if native_async else Mock(return_value=stream)
-    builds = {"node": {"build": "8.1.3.0-99-gf51e03f19"}}
-    session.info.return_value.info_on_all_nodes = (
-        AsyncMock(return_value=builds) if native_async else Mock(return_value=builds)
-    )
 
     async def call(name, **kwargs):
         if native_async:
@@ -629,8 +671,10 @@ async def operations(request, document_store, connections):
 
     yield SimpleNamespace(
         call=call,
+        cluster=cluster,
         session=session,
         builder=builder,
+        projections=projections,
         rows=rows,
         stream=stream,
         native_async=native_async,
@@ -739,7 +783,7 @@ def test_all_batch_outcomes_checked_and_nonduplicate_errors_take_precedence():
         _check_batch([duplicate, client, oversized], 3, policy=DuplicatePolicy.FAIL)
     assert type(exc.value) is DocumentStoreError
     assert exc.value.__cause__ is client.exception
-    assert "RecordTooBig" in str(exc.value) or str(ResultCode.RECORD_TOO_BIG) in str(exc.value)
+    assert "record too big" in str(exc.value).lower()
     with pytest.raises(DocumentStoreError, match="outcomes"):
         _check_batch([], 1, policy=DuplicatePolicy.SKIP)
 
@@ -775,26 +819,33 @@ async def test_filter_projects_full_document_and_replaces_only_retrieved_score(o
     assert result[0].score == 0.987
     assert result[0].embedding == document.embedding
     assert document.score == row.record.bins["document"]["score"] == 0.123
-    assert len(operations.builder.with_op_projection.call_args.args) == 3
-    operations.builder.order_by.assert_called_once_with("similarity", OrderByType.DOUBLE, Order.DESC)
+    operations.builder.bins.assert_called_once()  # Only the unranked query uses simple bin selection.
+    operations.projections["schema_version"].get.assert_called_once_with()
+    operations.projections["document"].get.assert_called_once_with()
+    assert isinstance(operations.projections["similarity"].select_from.call_args.args[0], Exp)
+    operations.builder.order_by.assert_called_once_with("similarity", BinDataType.DOUBLE, Order.DESC)
     operations.builder.top_k.assert_called_once_with(1)
-    operations.session.info.return_value.info_on_all_nodes.assert_called_once_with("build")
+    assert operations.cluster.supports_query_top_k.call_count == 2  # Warm-up and current topology.
+    operations.session.info.assert_not_called()
     operations.builder.limit.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    "builds",
+    ("capability", "message"),
     [
-        {},
-        {"a": {"build": "8.1.2.9"}},
-        {"a": {"build": "unknown"}},
-        {"a": {"build": "8.2.0.0"}, "b": {"build": "8.1.2.0"}},
+        ("supports_vector", "native VECTOR"),
+        ("supports_query_operations", "query operation projection"),
+        ("supports_query_top_k", "native Top-K"),
     ],
 )
-async def test_retrieval_rejects_incapable_or_unknown_cluster_without_query(operations, builds):
-    operations.session.info.return_value.info_on_all_nodes.return_value = builds
-    with pytest.raises(DocumentStoreError, match=r"native|capability"):
-        await operations.call("_embedding_retrieval", query_embedding=[1.0, 0.0, 0.0])
+async def test_retrieval_rejects_incapable_cluster_before_ordering_error_probe(operations, capability, message):
+    getattr(operations.cluster, capability).return_value = False
+    with pytest.raises(DocumentStoreError, match=message):
+        await operations.call(
+            "_embedding_retrieval",
+            query_embedding=[1.0, 0.0, 0.0],
+            filters={"field": "meta.number", "operator": ">", "value": 1},
+        )
     operations.session.query.assert_not_called()
 
 
@@ -809,7 +860,7 @@ async def test_top_k_error_probe_is_header_only_and_precedes_ranking(operations)
     operations.builder.with_no_bins.assert_called_once_with()
     operations.builder.limit.assert_called_once_with(1)
     operations.builder.top_k.assert_not_called()
-    operations.builder.with_op_projection.assert_not_called()
+    operations.builder.bin.assert_not_called()
 
 
 async def test_filter_errors_use_one_query_and_a_projected_error_flag(operations):
@@ -819,18 +870,16 @@ async def test_filter_errors_use_one_query_and_a_projected_error_flag(operations
         await operations.call("filter_documents", filters={"field": "meta.number", "operator": ">", "value": "1"})
     operations.session.query.assert_called_once()
     operations.builder.with_no_bins.assert_not_called()
-    operations.builder.with_op_projection.assert_called_once()
-
-
-async def test_error_only_projection_uses_same_type_cond_and_no_fail_expression_read(operations):
-    with patch.object(store_module, "ExpOperation", wraps=store_module.ExpOperation) as factory:
-        assert (
-            await operations.call("filter_documents", filters={"field": "meta.number", "operator": ">", "value": 1})
-            == []
-        )
-    assert [call.args[0] for call in factory.read.call_args_list] == ["document", "filter_error"]
-    assert factory.read.call_args_list[0].args[2] == store_module.ExpReadFlags.EVAL_NO_FAIL
-    assert factory.read.call_args_list[1].args[2] == store_module.ExpReadFlags.DEFAULT
+    operations.builder.bins.assert_not_called()
+    operations.projections["schema_version"].get.assert_called_once_with()
+    payload = operations.projections["document"].select_from
+    payload.assert_called_once()
+    assert isinstance(payload.call_args.args[0], Exp)
+    assert payload.call_args.kwargs == {"ignore_eval_failure": True}
+    error = operations.projections["filter_error"].select_from
+    error.assert_called_once()
+    assert isinstance(error.call_args.args[0], Exp)
+    assert not error.call_args.kwargs
 
 
 @pytest.mark.parametrize("values", [[], [0.0, 0.0, 0.0], [True, 0.0, 0.0], [float("inf"), 0.0, 0.0]])
@@ -847,27 +896,34 @@ async def test_invalid_queries_fail_before_connect(document_store, connections, 
 @pytest.mark.parametrize("policy", [DuplicatePolicy.FAIL, DuplicatePolicy.OVERWRITE])
 async def test_real_sdk_heterogeneous_chain_uses_single_native_batch(builder_type, policy):
     transport = MagicMock()
-    transport.batch_blocking.return_value = []
-    transport.batch = AsyncMock(return_value=[])
-    query = builder_type(client=transport, namespace="test", set_name="documents")
+    replies = [SimpleNamespace(record=None, result_code=ResultCode.OK, in_doubt=False, sub_code=None) for _ in range(3)]
+    transport.batch_blocking.return_value = replies
+    transport.batch = AsyncMock(return_value=replies)
+    query = builder_type(
+        client=transport, namespace="test", set_name="documents", behavior=store_module._STORE_BEHAVIOR
+    )
     dataset = DataSet.of("test", "documents")
     entries = [(str(i), _encode(Document(id=str(i), content=str(i)), 3)) for i in range(3)]
-    first = query.replace(dataset.id("0")) if policy is DuplicatePolicy.OVERWRITE else query.insert(dataset.id("0"))
+    verb = "replace" if policy is DuplicatePolicy.OVERWRITE else "insert"
+    first = query._start_write_segment(verb, dataset.id("0"))
     chain = _write_chain(first, entries, dataset, policy)
     factory_path = "aerospike_sdk.query_shared.BatchWriteOp"
     with patch(factory_path, wraps=sdk_query.BatchWriteOp) as factory:
         if builder_type is SyncQueryBuilder:
             with chain.execute(on_error=ErrorStrategy.IN_STREAM) as stream:
-                assert list(stream) == []
+                rows = list(stream)
             transport.batch_blocking.assert_called_once()
             assert len(transport.batch_blocking.call_args.args[0]) == 3
+            assert transport.batch_blocking.call_args.kwargs["batch_policy"].max_retries == 0
             transport.batch.assert_not_called()
         else:
             async with await chain.execute(on_error=ErrorStrategy.IN_STREAM) as stream:
-                assert [row async for row in stream] == []
+                rows = [row async for row in stream]
             transport.batch.assert_awaited_once()
             assert len(transport.batch.call_args.args[0]) == 3
+            assert transport.batch.call_args.kwargs["batch_policy"].max_retries == 0
             transport.batch_blocking.assert_not_called()
+        assert _check_batch(rows, 3, policy=policy) == 3
         assert factory.call_count == 3
         for call in factory.call_args_list:
             native_policy = call.kwargs["policy"]
@@ -983,7 +1039,15 @@ def test_temporal_shadows_preserve_original_and_distinguish_equality_from_orderi
     assert date["wall_us"] == date["utc_us"] == -1
     assert date["offset_us"] == 0 and date["strict_iso"] and date["order_valid"]
     end = bins["date_fields"]['["meta","end"]']
-    assert end["strict_iso"] and not end["order_valid"]
+    assert end["strict_iso"]
+    # Haystack ordering tries fromisoformat first; older runtimes reject 24:00.
+    try:
+        parsed_end = datetime.fromisoformat(document.meta["end"])
+    except ValueError:
+        assert not end["order_valid"]
+    else:
+        assert end["order_valid"]
+        assert end["wall_us"] == _date_descriptor(parsed_end)["wall_us"]
     assert bins["date_fields"]['["meta","partial"]']["strict_iso"] is False
     assert _date_descriptor("not a date") is None
     assert _decode(bins) == document

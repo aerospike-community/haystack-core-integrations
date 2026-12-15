@@ -53,9 +53,7 @@ async def test_native_async_payload_crud_reopen_and_warm_up(async_store):
     assert await store.filter_documents_async() == [doc]
     raw = await store._session_async.get(DataSet.of(store.namespace, store.set_name).id(doc.id))
     assert raw.ttl is None
-    assert raw.bins["embedding"].numpy_value.tolist() == pytest.approx(
-        [value / math.hypot(*doc.embedding) for value in doc.embedding]
-    )
+    assert raw.bins["embedding"].value == pytest.approx([value / math.hypot(*doc.embedding) for value in doc.embedding])
     assert raw.bins["document"]["embedding"] == doc.embedding
     await store.close_async()
     assert await store.filter_documents_async() == [doc]
@@ -242,15 +240,17 @@ async def test_native_async_io_heartbeat_cancellation_and_pushdown(live_wire, mo
         monkeypatch.undo()
 
 
-async def test_async_lost_write_acknowledgement(live_wire):
+@pytest.mark.parametrize("policy", [DuplicatePolicy.FAIL, DuplicatePolicy.OVERWRITE])
+async def test_async_lost_write_acknowledgement(live_wire, policy):
     store, proxy = live_wire
     try:
         await store.warm_up_async()
         proxy.drop_writes = True
         with pytest.raises(DocumentStoreError) as error:
-            await store.write_documents_async([Document(id="ack-lost", content="committed")])
+            await store.write_documents_async([Document(id="ack-lost", content="committed")], policy=policy)
         assert error.value.__cause__ is not None
-        assert "in_doubt" in str(error.value) or "in doubt" in str(error.value).lower()
+        assert "in_doubt=True" in str(error.value)
+        assert proxy.write_requests == 1
         proxy.drop_writes = False
         assert await store.filter_documents_async() == [Document(id="ack-lost", content="committed")]
     finally:

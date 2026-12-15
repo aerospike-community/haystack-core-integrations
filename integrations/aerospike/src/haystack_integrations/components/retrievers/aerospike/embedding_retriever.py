@@ -8,8 +8,8 @@ from haystack import Document, component, default_from_dict, default_to_dict
 from haystack.document_stores.types import FilterPolicy
 from haystack.document_stores.types.filter_policy import apply_filter_policy
 
+from haystack_integrations.common.aerospike._validation import _validate_top_k
 from haystack_integrations.document_stores.aerospike import AerospikeDocumentStore
-from haystack_integrations.document_stores.aerospike._converters import _validate_top_k
 
 
 @component
@@ -17,11 +17,9 @@ class AerospikeEmbeddingRetriever:
     """
     Retrieve Documents using exhaustive server-side cosine Top-K from Aerospike.
 
-    Requires a compatible server edition/client with native VECTOR, distance,
-    read projection, native Top-K, and durable deletion. Local, non-release Enterprise AP
-    behavior was tested; published `aerospike-sdk` / `aerospike/aerospike-server`
-    compatibility/minimum versions and Community Edition support are unverified.
-    Obtain a compatible released pair before production; there is no feature fallback.
+    Requires an Aerospike document store with native VECTOR, distance expressions,
+    query operation projection, and native Top-K. Tested with Aerospike Server
+    Enterprise 8.2.1.0 and `aerospike-sdk` 1.1.0. There is no feature fallback.
 
     Metadata filtering precedes ranking and limiting. Missing/zero embeddings
     are not searched; sparse/multivector embeddings only round-trip. Similarity

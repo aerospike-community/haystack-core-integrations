@@ -1,19 +1,14 @@
 # aerospike-haystack
 
 [Aerospike](https://aerospike.com/) Document Store and embedding retriever for
-[Haystack](https://haystack.deepset.ai/) 3.x, in an independent integration package.
-
-**Pre-release compatibility gate:** use only a server edition and client pair
-supporting native VECTOR, distance expressions, read projection, native Top-K,
-**and durable deletion**. A compatible local, non-release Enterprise AP environment has been
-tested; compatibility and minimum versions for published `aerospike-sdk` and
-`aerospike/aerospike-server` artifacts remain unverified. Do not assume a public
-Community Edition image meets these requirements. Obtain and verify a compatible
-released pair before production use. There is no feature fallback.
+[Haystack](https://haystack.deepset.ai/) 3.6.0 or later, using `aerospike-sdk` 1.1.0 or later.
+The integration was validated with Aerospike Server Enterprise 8.2.1.0.
+It requires native VECTOR, distance expressions, query operation projection,
+native Top-K, and durable deletion. Community Edition is not supported.
 
 ## Usage
 
-- [Quickstart](docs/quickstart.md): local prerequisites, illustrative Docker command,
+- [Quickstart](docs/quickstart.md): local prerequisites, a Docker command,
   and a complete example without model downloads or provider API keys.
 - [Design and operational contract](docs/design.md): storage, filters, exhaustive
   cosine search, duplicate policies, partial failures, and connection lifetime.
@@ -28,6 +23,10 @@ Top-K. Retrieval is exhaustive scan-and-rank, **not ANN**.
 ## Development
 
 Run from `integrations/aerospike/` with [Hatch](https://hatch.pypa.io/).
+If you used the earlier private SDK bootstrap, move aside its local `hatch.toml`
+and `.local-constraints.txt` overrides and recreate the Hatch environment to
+test with the published dependencies.
+
 Unit tests need no server; the TLS configuration tests require the OpenSSL CLI.
 For live tests, provision a compatible server with
 namespace `test`; the [quickstart](docs/quickstart.md#local-test-server) explains
@@ -48,8 +47,7 @@ server image.
 Live tests preserve supplied authentication credentials; unset or empty
 `AEROSPIKE_AUTH_USER`/`AEROSPIKE_AUTH_PASSWORD` pairs select unauthenticated local
 tests, while a partially supplied pair fails. See the
-[CI dependency gate](docs/design.md#ci-dependency-gate) for current PR validation
-and the outstanding portable-wheelhouse requirement.
+[CI setup](docs/design.md#ci) for hosted validation and optional live testing.
 
 ## License
 

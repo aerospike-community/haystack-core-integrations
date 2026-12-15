@@ -7,10 +7,11 @@ import shutil
 import socket
 import subprocess
 from threading import Thread
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
+from aerospike_sdk import PortMapAddressTranslator
 from aerospike_sdk.aio import Cluster
 from aerospike_sdk.sync import Cluster as SyncCluster
 from haystack.utils import Secret
@@ -63,11 +64,19 @@ def live_store_factory(live_connection):
         return store
 
     yield make
+    failures = []
     for store in stores:
         try:
             store.delete_documents([doc.id for doc in store.filter_documents()])
-        finally:
+        except BaseException as exc:
+            failures.append(exc)
+        try:
             store.close()
+        except BaseException as exc:
+            failures.append(exc)
+    if failures:
+        msg = "Failed to clean up Aerospike test stores"
+        raise BaseExceptionGroup(msg, failures)
 
 
 @pytest.fixture
@@ -77,31 +86,36 @@ def live_store(live_store_factory):
 
 @pytest.fixture
 def live_wire(live_store, monkeypatch):
-    original_port = live_store.port
-    with _WireProxy((live_store.host, original_port)) as proxy:
+    original_host, original_port = live_store.host, live_store.port
+    with _WireProxy((original_host, original_port)) as proxy, monkeypatch.context() as patch_definition:
         thread = Thread(target=proxy.serve_forever, daemon=True)
         thread.start()
         sync_definition = store_module.SyncClusterDefinition
         async_definition = store_module.ClusterDefinition
-        # Keep discovery from bypassing the transparent capture endpoint.
-        monkeypatch.setattr(
+        # Route the advertised address of the single test node through the capture endpoint.
+        advertised_host = f"[{original_host}]" if ":" in original_host else original_host
+        proxy_host, proxy_port = proxy.server_address
+        translator = PortMapAddressTranslator({f"{advertised_host}:{original_port}": f"{proxy_host}:{proxy_port}"})
+        patch_definition.setattr(
             store_module,
             "SyncClusterDefinition",
-            lambda **kwargs: sync_definition(**kwargs).restricting_cluster_to_seeds(),
+            lambda **kwargs: sync_definition(**kwargs).with_address_translation(translator),
         )
-        monkeypatch.setattr(
+        patch_definition.setattr(
             store_module,
             "ClusterDefinition",
-            lambda **kwargs: async_definition(**kwargs).restricting_cluster_to_seeds(),
+            lambda **kwargs: async_definition(**kwargs).with_address_translation(translator),
         )
-        live_store.port = proxy.server_address[1]
+        live_store.host, live_store.port = proxy_host, proxy_port
         try:
             yield live_store, proxy
         finally:
-            live_store.close()
-            live_store.port = original_port
-            proxy.shutdown()
-            thread.join(timeout=5)
+            try:
+                live_store.close()
+            finally:
+                live_store.host, live_store.port = original_host, original_port
+                proxy.shutdown()
+                thread.join(timeout=5)
 
 
 @pytest.fixture(autouse=True)
@@ -117,6 +131,19 @@ def tls_files(tmp_path):
     openssl = shutil.which("openssl")
     if openssl is None:
         pytest.fail("OpenSSL CLI is required for local TLS configuration tests.")
+    # LibreSSL supports config-file extensions but does not provide req -addext.
+    config = tmp_path / "openssl.cnf"
+    config.write_text(
+        "[req]\n"
+        "distinguished_name = dn\n"
+        "x509_extensions = extensions\n"
+        "prompt = no\n"
+        "\n[dn]\n"
+        "CN = cluster.example\n"
+        "\n[extensions]\n"
+        "subjectAltName = DNS:cluster.example\n",
+        encoding="utf-8",
+    )
     subprocess.run(  # noqa: S603 - fixed local certificate-generation command
         [
             openssl,
@@ -127,10 +154,8 @@ def tls_files(tmp_path):
             "-nodes",
             "-days",
             "1",
-            "-subj",
-            "/CN=cluster.example",
-            "-addext",
-            "subjectAltName=DNS:cluster.example",
+            "-config",
+            str(config),
             "-keyout",
             str(key),
             "-out",
@@ -155,5 +180,11 @@ def connections():
         patch(f"{module}.ClusterDefinition", autospec=True) as async_definition,
     ):
         sync_definition.return_value.connect.return_value = MagicMock(spec=SyncCluster)
-        async_definition.return_value.connect.return_value = MagicMock(spec=Cluster)
+        # SDK connect() is an awaitable factory rather than an async def.
+        async_definition.return_value.connect = AsyncMock(return_value=MagicMock(spec=Cluster))
+        for definition in (sync_definition, async_definition):
+            cluster = definition.return_value.connect.return_value
+            cluster.supports_vector.return_value = True
+            cluster.supports_query_operations.return_value = True
+            cluster.supports_query_top_k.return_value = True
         yield sync_definition, async_definition

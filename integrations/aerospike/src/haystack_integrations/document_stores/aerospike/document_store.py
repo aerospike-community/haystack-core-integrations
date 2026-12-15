@@ -4,28 +4,27 @@
 
 import asyncio
 import math
-import re
 from contextlib import suppress
 from dataclasses import replace
 from threading import Lock
 from typing import Any, TypeVar
 
-from aerospike_async import ExpOperation, ExpReadFlags, Operation
 from aerospike_sdk import (
+    Behavior,
+    BinDataType,
     DataSet,
     ErrorStrategy,
     Exp,
     Order,
-    OrderByType,
-    QueryHint,
     RecordExistsError,
     RecordNotFoundError,
     RecordResult,
     Vector,
+    VectorDistanceMetric,
 )
 from aerospike_sdk.aio import Cluster, ClusterDefinition, Session
 from aerospike_sdk.aio.operations.query import QueryBuilder, WriteSegmentBuilder
-from aerospike_sdk.policy import SystemSettings, TransactionSettings
+from aerospike_sdk.policy import Settings, SystemSettings, TransactionSettings
 from aerospike_sdk.sync import Cluster as SyncCluster
 from aerospike_sdk.sync import ClusterDefinition as SyncClusterDefinition
 from aerospike_sdk.sync import Session as SyncSession
@@ -37,12 +36,17 @@ from haystack.document_stores.types import DuplicatePolicy
 from haystack.errors import FilterError
 from haystack.utils import Secret
 
-from ._converters import _chunks, _decode, _prepare_documents, _query_vector, _validate_top_k
+from haystack_integrations.common.aerospike._validation import _validate_top_k
+
+from ._converters import _chunks, _decode, _prepare_documents, _query_vector
 from ._filters import _compile_filters, _CompiledFilter
 
 _ClusterDefinitionT = TypeVar("_ClusterDefinitionT", ClusterDefinition, SyncClusterDefinition)
 _QueryT = TypeVar("_QueryT", QueryBuilder, SyncQueryBuilder)
 _WriteT = TypeVar("_WriteT", WriteSegmentBuilder, SyncWriteSegmentBuilder)
+
+# Do not replay even idempotent mutations after an uncertain outcome.
+_STORE_BEHAVIOR = Behavior.DEFAULT.derive_with_changes("haystack-document-store", writes=Settings(max_retries=0))
 
 
 def _write_chain(
@@ -55,7 +59,7 @@ def _write_chain(
         else:
             builder = builder.insert(dataset.id(document_id))
         builder.put(bins).never_expire()
-    return builder.respond_all_keys()
+    return builder
 
 
 def _check_batch(rows: list[RecordResult], expected: int, *, policy: DuplicatePolicy | None = None) -> int:
@@ -88,54 +92,46 @@ def _check_batch(rows: list[RecordResult], expected: int, *, policy: DuplicatePo
     return successes
 
 
-def _check_capabilities(builds: dict[str, dict[str, str]]) -> None:
-    # Use live public info, not the client's private cached capability fields.
-    # This is the native Top-K gate used by the SDK's lower client; without it
-    # that client may silently download and rank ordinary query results.
-    minimum = (8, 1, 3, 0)
-    if not builds:
-        msg = "Aerospike returned no node builds; native Top-K capability is unknown."
+def _check_capabilities(cluster: SyncCluster | Cluster | None) -> None:
+    if cluster is None:
+        msg = "Aerospike cluster is unavailable."
         raise DocumentStoreError(msg)
-    for node, info in builds.items():
-        match = re.match(r"^(\d+)\.(\d+)\.(\d+)\.(\d+)", info.get("build", ""))
-        if match is None or tuple(map(int, match.groups())) < minimum:
-            msg = f"Aerospike node {node!r} does not report native VECTOR/projection/Top-K support (8.1.3.0+)."
-            raise DocumentStoreError(msg)
+    if not cluster.supports_vector():
+        msg = "Aerospike cluster does not report native VECTOR support on every connected node."
+        raise DocumentStoreError(msg)
+    if not cluster.supports_query_operations():
+        msg = "Aerospike cluster does not report query operation projection support on every connected node."
+        raise DocumentStoreError(msg)
+    if not cluster.supports_query_top_k():
+        msg = "Aerospike cluster does not report native Top-K support on every connected node."
+        raise DocumentStoreError(msg)
 
 
 def _filter_query(builder: _QueryT, compiled: _CompiledFilter) -> _QueryT:
-    builder.with_hint(QueryHint(allow_scans_with_where=True))
     if not compiled.can_error:
         builder.where(compiled.match)
         builder.bins(["schema_version", "document"])
         return builder
     # Error-only rows carry a flag, not the full Document. No matching decision
     # is made from downloaded data, and no extra scan is needed without LIMIT.
-    # UNKNOWN + EVAL_NO_FAIL omits that payload; NIL would conflict with the MAP branch type.
+    # UNKNOWN omits the payload when evaluation failures are ignored; NIL conflicts with the MAP branch type.
     builder.where(Exp.or_([compiled.match, compiled.error]))
-    builder.with_op_projection(
-        Operation.get_bin("schema_version"),
-        ExpOperation.read(
-            "document",
-            Exp.cond([Exp.not_(compiled.error), Exp.map_bin("document"), Exp.unknown()]),
-            ExpReadFlags.EVAL_NO_FAIL,
-        ),
-        ExpOperation.read("filter_error", compiled.error, ExpReadFlags.DEFAULT),
+    builder.bin("schema_version").get()
+    builder.bin("document").select_from(
+        Exp.cond([Exp.not_(compiled.error), Exp.map_bin("document"), Exp.unknown()]), ignore_eval_failure=True
     )
+    builder.bin("filter_error").select_from(compiled.error)
     return builder
 
 
 def _rank_query(builder: _QueryT, compiled: _CompiledFilter, vector: Vector, top_k: int) -> _QueryT:
-    builder.with_hint(QueryHint(allow_scans_with_where=True))
     builder.where(Exp.and_([compiled.match, Exp.bin_exists("embedding")]))
-    builder.with_op_projection(
-        Operation.get_bin("schema_version"),
-        Operation.get_bin("document"),
-        ExpOperation.read(
-            "similarity", Exp.cosine_similarity(vector, Exp.vector_bin("embedding")), ExpReadFlags.DEFAULT
-        ),
+    builder.bin("schema_version").get()
+    builder.bin("document").get()
+    builder.bin("similarity").select_from(
+        Exp.vector_distance(VectorDistanceMetric.COSINE_SIMILARITY, vector, Exp.vector_bin("embedding"))
     )
-    builder.order_by("similarity", OrderByType.DOUBLE, Order.DESC)
+    builder.order_by("similarity", BinDataType.DOUBLE, Order.DESC)
     builder.top_k(top_k)
     return builder
 
@@ -159,12 +155,10 @@ class AerospikeDocumentStore:
     """
     Store independent Documents and retrieve them using server-side filters and cosine Top-K.
 
-    Requires a compatible server edition/client with native VECTOR, distance,
-    read projection, native Top-K, and durable deletion. A local, non-release Enterprise AP
-    environment was tested; published `aerospike-sdk` / `aerospike/aerospike-server`
-    compatibility and minimum versions are unverified, including Community Edition.
-    Obtain a compatible released pair before production use; native failures
-    raise errors rather than selecting a feature fallback.
+    Requires a server with native VECTOR, distance expressions, query operation
+    projection, native Top-K, and durable deletion. Tested with Aerospike Server
+    Enterprise 8.2.1.0 and `aerospike-sdk` 1.1.0. Community Edition is not
+    supported. Missing capabilities raise errors rather than selecting a fallback.
 
     Writes atomically replace or create individual records and explicitly never
     expire. Batches are bounded, nontransactional, and may partially complete.
@@ -173,9 +167,8 @@ class AerospikeDocumentStore:
     an oversized record raises DocumentStoreError, never truncates or splits.
 
     Filtering/counting scan the exclusive set; vector retrieval is exhaustive
-    O(ND) server-side cosine ranking, not ANN. Live public build info on every
-    node gates native Top-K before retrieval to prevent client rank-all fallback;
-    this numeric check alone does not establish all required capabilities.
+    O(ND) server-side cosine ranking, not ANN. The SDK checks the connected nodes'
+    vector, query projection and Top-K capabilities at warm-up and before ranking.
     No indexes or automatic schema migrations are created. Enumeration has no ordering
     guarantee; Top-K ties follow server digest ordering. Queries do not promise
     a multi-query snapshot.
@@ -224,12 +217,13 @@ class AerospikeDocumentStore:
             Overrides the SDK's `AEROSPIKE_USE_SERVICES_ALTERNATE` environment default.
         :param tls_name: Server certificate identity/SNI name. Enables verified TLS for all connections;
             `None` disables TLS. Must match the server certificate and configured TLS name.
-        :param tls_ca_file: PEM CA file for server verification. Requires `tls_name`; `None` uses system trust.
+        :param tls_ca_file: PEM CA file for server verification. Requires `tls_name`; `None` uses the
+            native client's bundled public roots, not the OS trust store.
             Files are loaded by the SDK at warm-up, not during construction.
         :param tls_client_cert_file: PEM client certificate for mutual TLS. Requires `tls_name` and
             `tls_client_key_file`. This configures transport authentication, not native/PKI database authorization.
         :param tls_client_key_file: Unencrypted PKCS#8 PEM client key file; requires `tls_client_cert_file`.
-            The SDK does not support encrypted keys/key passwords. Only paths, never key contents, are serialized.
+            This integration does not expose key passwords. Only paths, never key contents, are serialized.
         :raises TypeError: Configuration values have incorrect types, including plaintext credentials.
         :raises ValueError: A name/path is empty, the port/dimension is invalid, or TLS options are incomplete.
         """
@@ -342,11 +336,12 @@ class AerospikeDocumentStore:
             definition.with_native_credentials(user_name=username, password=password)
         definition.using_services_alternate(enabled=self.use_services_alternate)
         if self.tls_name is not None:
-            tls = definition.with_tls_config_of().tls_name(self.tls_name)
-            if self.tls_ca_file is not None:
-                tls.ca_file(self.tls_ca_file)
-            if self.tls_client_cert_file is not None and self.tls_client_key_file is not None:
-                tls.client_cert_file(self.tls_client_cert_file).client_key_file(self.tls_client_key_file)
+            definition.with_tls_config(
+                tls_name=self.tls_name,
+                ca_file=self.tls_ca_file,
+                client_cert_file=self.tls_client_cert_file,
+                client_key_file=self.tls_client_key_file,
+            )
         # SDK defaults otherwise enable implicit multi-record transactions on SC namespaces.
         definition.with_system_settings(
             settings=SystemSettings(transactions=TransactionSettings(implicit_batch_write_transactions=False))
@@ -360,7 +355,7 @@ class AerospikeDocumentStore:
         Must not be called on a running event-loop thread; use `warm_up_async` there.
 
         :raises ValueError: Only one credential is present or either credential is empty.
-        :raises DocumentStoreError: Connection or session creation fails.
+        :raises DocumentStoreError: Connection or session creation fails or the cluster lacks required capabilities.
         """
         with self._lock:
             if self._cluster is not None:
@@ -369,11 +364,14 @@ class AerospikeDocumentStore:
             try:
                 cluster = definition.connect()
                 try:
-                    session = cluster.create_session()
+                    _check_capabilities(cluster)
+                    session = cluster.create_session(_STORE_BEHAVIOR)
                 except BaseException:
                     with suppress(Exception):
                         cluster.close()
                     raise
+            except DocumentStoreError:
+                raise
             except Exception as exc:
                 msg = "Failed to initialize the synchronous Aerospike connection."
                 raise DocumentStoreError(msg) from exc
@@ -396,7 +394,8 @@ class AerospikeDocumentStore:
         Idempotently connect the native asynchronous client on the current event loop.
 
         :raises ValueError: Only one credential is present or either credential is empty.
-        :raises DocumentStoreError: Connection/session creation fails or an open client belongs to another loop.
+        :raises DocumentStoreError: Connection or session creation fails, the cluster lacks required capabilities,
+            or an open client belongs to another loop.
         """
         async with self._get_async_lock():
             if self._cluster_async is not None:
@@ -405,11 +404,14 @@ class AerospikeDocumentStore:
             try:
                 cluster = await definition.connect()
                 try:
-                    session = cluster.create_session()
+                    _check_capabilities(cluster)
+                    session = cluster.create_session(_STORE_BEHAVIOR)
                 except BaseException:
                     with suppress(Exception):
                         await cluster.close()
                     raise
+            except DocumentStoreError:
+                raise
             except Exception as exc:
                 msg = "Failed to initialize the asynchronous Aerospike connection."
                 raise DocumentStoreError(msg) from exc
@@ -644,7 +646,6 @@ class AerospikeDocumentStore:
                 with (
                     session.delete([dataset.id(key) for key, _ in chunk])
                     .with_durable_delete()
-                    .respond_all_keys()
                     .execute(on_error=ErrorStrategy.IN_STREAM) as stream
                 ):
                     rows = list(stream)
@@ -677,7 +678,6 @@ class AerospikeDocumentStore:
                 async with (
                     await session.delete([dataset.id(key) for key, _ in chunk])
                     .with_durable_delete()
-                    .respond_all_keys()
                     .execute(on_error=ErrorStrategy.IN_STREAM) as stream
                 ):
                     rows = [row async for row in stream]
@@ -699,13 +699,12 @@ class AerospikeDocumentStore:
         session = self._sync_session()
         dataset = DataSet.of(self.namespace, self.set_name)
         try:
-            _check_capabilities(session.info().info_on_all_nodes("build"))
+            _check_capabilities(self._cluster)
             if compiled.can_error:
                 # An error flag in the Top-K projection cannot see errors on
                 # records excluded by LIMIT (or without embeddings).
                 probe = session.query(dataset)
                 probe.where(compiled.error)
-                probe.with_hint(QueryHint(allow_scans_with_where=True))
                 probe.with_no_bins().limit(1)
                 with probe.execute(on_error=ErrorStrategy.IN_STREAM) as stream:
                     for row in stream:
@@ -731,11 +730,10 @@ class AerospikeDocumentStore:
         session = await self._async_session()
         dataset = DataSet.of(self.namespace, self.set_name)
         try:
-            _check_capabilities(await session.info().info_on_all_nodes("build"))
+            _check_capabilities(self._cluster_async)
             if compiled.can_error:
                 probe = session.query(dataset)
                 probe.where(compiled.error)
-                probe.with_hint(QueryHint(allow_scans_with_where=True))
                 probe.with_no_bins().limit(1)
                 async with await probe.execute(on_error=ErrorStrategy.IN_STREAM) as stream:
                     async for row in stream:

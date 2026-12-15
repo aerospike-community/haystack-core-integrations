@@ -2,20 +2,22 @@
 
 ## Compatibility and scope
 
-This is a pre-release integration. Use only a server edition with native VECTOR,
-distance expressions, read projection, native Top-K, **and durable deletion**,
-together with a compatible `aerospike-sdk` client. A compatible local, non-release
-Enterprise AP environment passed the unit/live suites, including all 49 unchanged
-shared Document Store cases. Published `aerospike-sdk` / `aerospike/aerospike-server`
-compatibility and minimum versions have **not** been verified. Obtain a compatible
-released pair before production use; neither Community Edition nor an ordinary
-public image tag is established as compatible.
+The integration requires `haystack-ai>=3.6.0` and `aerospike-sdk>=1.1.0`; the SDK
+installs its matching native binding. Every node must run Aerospike Server 8.2.1
+or later for vector distance and native Top-K, as documented in the
+[SDK 1.1.0 Vectors and Top-K guide](https://github.com/aerospike/aerospike-client-python-sdk/blob/v1.1.0/docs/guide/vectors.md).
+The server must also support query operation projection and **durable deletion**.
+Community Edition is not supported.
 
-The integration does not emulate missing features: native operation failures
-raise errors. Before each vector query, it checks live build information on all
-nodes to reject builds below the native Top-K gate or unknown builds, preventing
-the client's rank-all fallback. Passing that numeric check alone does not prove
-edition, VECTOR, projection, or durable-delete support.
+The published Python packages were validated with the Aerospike Server
+Enterprise 8.2.1.0 image in a single-node AP setup. See the
+[local test server setup](quickstart.md#local-test-server) to reproduce it.
+
+At warm-up and before each vector retrieval, the store uses the SDK's cluster
+capability checks for VECTOR, query operation projection, and Top-K. These
+checks use the topology known to the SDK and do not verify durable deletion;
+an unsupported durable delete raises a backend error. The integration does
+not emulate missing features, and the SDK has no client-side Top-K fallback.
 
 The independent `aerospike-haystack` package plugs into the existing Haystack 3.x
 Document Store protocol and `Pipeline`, without core changes. Documents are
@@ -28,9 +30,19 @@ sparse/multivector search, index management, or extended-store analytics is offe
 
 `AerospikeDocumentStore` requires keyword arguments `namespace`, `set_name`, and
 `embedding_dimension`; it has no default namespace, set, or dimension.
-`host="localhost"`, `port=3000`, and `use_services_alternate=False` are the
-connection defaults. The seed and discovered service addresses must be reachable;
-the alternate-services flag explicitly overrides the SDK's environment default.
+`host` and `port` (defaulting to `localhost` and `3000`) provide a single
+bootstrap seed to the SDK; they do not restrict discovery to that node. The seed
+must be reachable at startup because the store does not provide multi-seed
+startup failover.
+
+The application must also be able to reach every discovered node at its
+advertised standard service address and port. If the cluster advertises
+alternate service endpoints for the application's network, set
+`use_services_alternate=True` to use those advertised addresses and ports instead.
+This setting applies to both sync and async clients and defaults to `False`,
+overriding the SDK's `AEROSPIKE_USE_SERVICES_ALTERNATE` environment default.
+Connectivity failures can surface as `DocumentStoreError` during warm-up or
+later operations.
 
 The namespace must already exist. Reserve the set **exclusively** for one logical
 store with one embedding dimension/schema; independent retrievers can share that
@@ -48,7 +60,8 @@ credentials are rejected. Use environment-backed Secrets for serialization.
 Set `tls_name` to the certificate identity/SNI name configured on the server to
 enable verified TLS for the entire connection, in both sync and async clients.
 The service `port` must then be the server's TLS port. `tls_ca_file` supplies a
-PEM CA file; omitting it uses the SDK's system trust store. The SDK applies the
+PEM CA file; omitting it uses the native client's bundled public roots, not the
+operating system's trust store. The SDK applies the
 TLS name to the seed Host and verifies the server identity; verification cannot
 be disabled through this integration. File options require `tls_name`.
 `tls_name=None` (the default) leaves TLS disabled.
@@ -56,8 +69,8 @@ be disabled through this integration. File options require `tls_name`.
 For mutual TLS, supply **both** `tls_client_cert_file` (PEM certificate) and
 `tls_client_key_file` (unencrypted PKCS#8 PEM key). This configures the transport,
 not database PKI authorization; native database credentials remain separate
-Secrets. Encrypted keys/key passwords and login-only TLS are not supported by
-the installed SDK builder and are not exposed. Protect key files using filesystem
+Secrets. The integration does not expose encrypted keys/key passwords or
+login-only TLS. Protect key files using filesystem
 permissions. Paths, not certificate/key contents, round-trip in serialization;
 the SDK reads the files only when connecting. The same files must be available
 on the machine restoring a serialized store.
@@ -155,10 +168,10 @@ Every returned row is checked. Duplicate-only FAIL errors raise
 `DocumentStoreError`. Errors retain the native cause and available IDs/outcomes,
 including `in_doubt`; transport failures can leave completion unknown.
 
-There is no rollback or automatic whole-call retry. A timeout/lost write
+There is no rollback or automatic mutation retry, even for idempotent writes
+and deletes. A timeout/lost write
 acknowledgement does **not** prove failure to commit. Inspect/reconcile state
-before retrying according to your duplicate policy. SDK-native request retry
-behavior is not a whole-call atomicity guarantee.
+before retrying according to your duplicate policy.
 
 ## Server-side filters and dates
 
@@ -185,10 +198,12 @@ retains Python's nested numeric/bool equivalence.
 Strict ISO date strings can compare equal as instants despite different offsets;
 raw strings remain unchanged on return. Ordering uses date parsing, not a
 lexicographic string fallback; partial dates can participate in ordering without
-becoming strict-ISO equals. ISO end-of-day `24:00` can be equal to the next midnight
-but is invalid for ordering. Fixed-offset/UTC datetime **filter objects** and ISO
-strings are supported. Named/DST-sensitive `tzinfo` objects are explicitly
-rejected with `FilterError`; convert to an ISO string or fixed offset first.
+becoming strict-ISO equals. ISO end-of-day `24:00` can be equal to the next
+midnight; it participates in ordering only on runtimes whose `datetime.fromisoformat`
+accepts it. Use the next day's `00:00` for portable ordering. Fixed-offset/UTC
+datetime **filter objects** and ISO strings are supported. Named/DST-sensitive
+`tzinfo` objects are explicitly rejected with `FilterError`; convert to an ISO
+string or fixed offset first.
 
 Malformed filters and visited invalid ordering comparisons raise `FilterError`,
 including collection-vs-number ordering (where the core utility can leak an
@@ -213,8 +228,14 @@ raw cosine similarity descending, normally in `[-1, 1]`, with ascending native
 digest order for ties, not ID/insertion order. Scores retain native floating-point
 precision; they are not rounded to the authored vector's decimal notation.
 At most K results are returned, possibly fewer or none. Missing/zero embeddings
-are excluded. Each returned Document has its score replaced by the query
-similarity; stored score and all other fields remain unchanged.
+are excluded. A foreign record with a malformed or incompatible search operand
+(for example, a non-VECTOR bin or a vector with a different element type or
+dimension) yields an unknown distance. The store requires a valid projected
+distance, so those records are skipped, not coerced or reranked. See
+[vector distance in the SDK 1.1.0 guide](https://github.com/aerospike/aerospike-client-python-sdk/blob/v1.1.0/docs/guide/vectors.md#vector-distance).
+This does not relax the exclusive-set requirement. Each returned Document has
+its score replaced by the query similarity; stored score and all other fields
+remain unchanged.
 
 This is **exhaustive scan-and-rank**, roughly O(ND) for N records and D dimensions,
 not an ANN index or sublinear search. Native Top-K bounds returned candidates,
@@ -262,42 +283,27 @@ assert restored.to_dict() == pipeline.to_dict()
 ```
 
 Local tests cover payload/TTL behavior, per-ID races, partial/in-doubt writes,
-filter-before-Top-K wire fields, native async event-loop progress, and cold
-process restart retention/deletion. See the actual suites:
+filter-before-Top-K wire fields, native async event-loop progress, durable-delete
+tombstones, and client close/reopen. See the actual suites:
 [store](../tests/test_document_store.py),
 [async/Pipeline](../tests/test_document_store_async.py),
 [filters](../tests/test_filters.py), and [retriever](../tests/test_retrievers.py).
-The file-backed single-node AP/RF1 test environment is **not** production topology
-or power-loss durability evidence; no multi-node failure or power-loss testing
-is claimed.
+The file-backed single-node AP/RF1 test environment does not validate multi-node
+connectivity, failover, or power-loss durability.
 
-## CI dependency gate
+## CI
 
-Pull requests run lint and bytecode syntax checks in isolated GitHub-hosted
-environments on Linux, macOS, and Windows with Python 3.11 and 3.14, without
-installing the integration or SDK. These checks are **not unit/type validation**.
-Persistent self-hosted runners never execute pull-request code.
+GitHub-hosted runners install the published dependencies and run lint, type
+checks and server-independent unit tests on Linux, macOS and Windows with
+Python 3.11 and 3.14. Pull-request code does not run on self-hosted runners
+or receive Aerospike credentials.
 
-The `pr-unit-types` job is explicitly blocked until maintainers provide
-`AEROSPIKE_PR_WHEELHOUSE_URL` and `AEROSPIKE_PR_WHEELHOUSE_SHA256` repository
-variables. The URL must be a publicly readable HTTPS ZIP of trusted, prebuilt,
-validated Linux CPython 3.12 wheels, with the ZIP's SHA-256 in the second
-variable. Place all wheels and a hash-locked `requirements.lock` at the ZIP root.
-The lock must list **every** runtime dependency (including compatible prerelease
-core, SDK, native async client, and required type stubs), using package/version
-requirements with SHA-256 hashes. Installation uses `--no-index --no-deps
---require-hashes`, then `uv pip check`, so the SDK's moving Git dependency
-cannot silently rebuild or replace the tested native client. Public tooling
-(Hatch, pytest, mypy, uv, and integration build tools) is installed separately.
-Only the unit tests/types job is enabled by this bundle; no live server is
-contacted. Extend its OS/Python coverage only after those wheels are validated.
-
-No such portable wheelhouse has been provisioned/validated here. The tested
-native client was built with a local Rust-core override, while the SDK metadata
-points at a moving native-client Git branch. Upstream dev-channel workflows
-publish to an internal JFrog repository using upstream OIDC credentials, not an
-artifact available to untrusted fork PRs. Installing similarly named public
-packages or merely pinning the Python SDK commit does not reproduce the tested
-stack. Until maintainers publish the validated bundle (without credentials),
-the workflow reports the missing unit/type gate explicitly. The existing
-provisioned job remains available only for non-PR events.
+For optional live tests on main pushes and scheduled runs, provide `pipx` on the
+runner, set both `AEROSPIKE_CI_ENABLED` and
+`AEROSPIKE_SERVER_TESTS_ENABLED` to `true` and set `AEROSPIKE_CI_RUNNER_LABELS`
+to a JSON array including `self-hosted`. Supply a single-node server configured
+as in the [quickstart](quickstart.md#local-test-server). The wire tests require
+the node to advertise the same endpoint that the test runner uses. Override the
+local test defaults with `AEROSPIKE_HOST`, `AEROSPIKE_PORT` and
+`AEROSPIKE_NAMESPACE` repository variables, and use secrets
+`AEROSPIKE_AUTH_USER` and `AEROSPIKE_AUTH_PASSWORD` when authentication is enabled.

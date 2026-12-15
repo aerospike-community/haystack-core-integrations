@@ -5,9 +5,9 @@
 """
 Run local sync/native async Pipelines with hand-authored vectors.
 
-Requires a compatible server edition/client with native VECTOR, distance,
-projection, Top-K and durable deletion. Published compatibility is unverified;
-see docs/quickstart.md. Only records in a newly generated example set are deleted.
+Requires aerospike-sdk 1.1.0 or later and a compatible server. Validated with
+Aerospike Server Enterprise 8.2.1.0; see docs/quickstart.md for setup. Only
+records in a newly generated example set are deleted.
 """
 
 import asyncio
