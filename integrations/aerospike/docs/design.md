@@ -291,6 +291,26 @@ tombstones, and client close/reopen. See the actual suites:
 The file-backed single-node AP/RF1 test environment does not validate multi-node
 connectivity, failover, or power-loss durability.
 
+### Multi-node connectivity check
+
+Use a healthy test cluster with at least two nodes, an AP namespace with
+replication factor 1, and all [required server capabilities](#compatibility-and-scope).
+Supply two different nodes accessible directly from the test runner:
+
+```sh
+AEROSPIKE_HOST=node1.example.com AEROSPIKE_PORT=3000 \
+  AEROSPIKE_PEER_HOST=node2.example.com AEROSPIKE_NAMESPACE=test \
+  hatch run test:integration tests/test_document_store_async.py::test_live_multinode_discovery_and_top_k
+```
+
+`AEROSPIKE_PEER_PORT` defaults to `AEROSPIKE_PORT`; set it when the ports differ.
+Set `AEROSPIKE_USE_SERVICES_ALTERNATE=1` to test advertised alternate endpoints,
+and supply the same authentication environment variables as for the live suite
+if required. The test skips when no peer is configured and fails if either
+client cannot reach the same set of at least two nodes. It uses an isolated set
+and verifies writes, reads, global Top-K, and deletes across different seeds,
+as well as record placement on more than one node. It does not test failover.
+
 ## CI
 
 GitHub-hosted runners install the published dependencies and run lint, type

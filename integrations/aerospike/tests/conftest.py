@@ -31,19 +31,25 @@ def _live_credentials():
     }
 
 
+def _live_config():
+    return {
+        "host": os.environ.get("AEROSPIKE_HOST", "127.0.0.1"),
+        "port": int(os.environ.get("AEROSPIKE_PORT", "3300")),
+        "namespace": os.environ.get("AEROSPIKE_NAMESPACE", "test"),
+        **_live_credentials(),
+    }
+
+
 @pytest.fixture(scope="session")
 def live_connection():
-    host = os.environ.get("AEROSPIKE_HOST", "127.0.0.1")
-    port = int(os.environ.get("AEROSPIKE_PORT", "3300"))
-    namespace = os.environ.get("AEROSPIKE_NAMESPACE", "test")
+    config = _live_config()
     try:
-        with socket.create_connection((host, port), timeout=2):
+        with socket.create_connection((config["host"], config["port"]), timeout=2):
             pass
     except OSError as exc:
         if os.environ.get("AEROSPIKE_REQUIRE_SERVER") == "1":
             pytest.fail(f"Required Aerospike server unavailable: {exc}")
         pytest.skip(f"Aerospike server unavailable: {exc}")
-    config = {"namespace": namespace, "host": host, "port": port, **_live_credentials()}
     store = AerospikeDocumentStore(**config, set_name="hc_probe", embedding_dimension=3)
     try:
         store.warm_up()
@@ -82,6 +88,32 @@ def live_store_factory(live_connection):
 @pytest.fixture
 def live_store(live_store_factory):
     return live_store_factory()
+
+
+@pytest.fixture
+def live_cluster_stores():
+    peer_host = os.environ.get("AEROSPIKE_PEER_HOST")
+    peer_port = os.environ.get("AEROSPIKE_PEER_PORT")
+    if not peer_host:
+        if peer_port:
+            pytest.fail("AEROSPIKE_PEER_PORT requires AEROSPIKE_PEER_HOST.")
+        pytest.skip("Set AEROSPIKE_PEER_HOST to enable the multi-node Aerospike test.")
+
+    config = _live_config()
+    peer = peer_host, int(peer_port or config["port"])
+    if peer == (config["host"], config["port"]):
+        pytest.fail("Use different Aerospike nodes as bootstrap seeds.")
+    config.update(
+        set_name=f"hc_{uuid4().hex[:20]}",
+        embedding_dimension=3,
+        use_services_alternate=os.environ.get("AEROSPIKE_USE_SERVICES_ALTERNATE") == "1",
+    )
+    sync_store = AerospikeDocumentStore(**config)
+    async_store = AerospikeDocumentStore(**(config | {"host": peer[0], "port": peer[1]}))
+    try:
+        yield sync_store, async_store
+    finally:
+        sync_store.close()
 
 
 @pytest.fixture

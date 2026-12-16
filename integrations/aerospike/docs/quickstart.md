@@ -12,8 +12,9 @@ From `integrations/aerospike/`, start the validated Enterprise image:
 ```sh
 docker run -d --name haystack-aerospike-quickstart \
   --ulimit nofile=65536:65536 -p 127.0.0.1:3300:3000 \
-  -v "$PWD/tests/test_files/aerospike.conf:/etc/aerospike/aerospike.conf:ro" \
-  aerospike/aerospike-server-enterprise:8.2.1.0
+  -v "$PWD/tests/test_files/aerospike.conf:/etc/aerospike/haystack-test.conf:ro" \
+  aerospike/aerospike-server-enterprise:8.2.1.0 \
+  asd --config-file /etc/aerospike/haystack-test.conf
 ```
 
 The supplied [test config](../tests/test_files/aerospike.conf) creates namespace

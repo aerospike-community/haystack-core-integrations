@@ -74,6 +74,57 @@ async def test_native_async_payload_crud_reopen_and_warm_up(async_store):
     assert all("tombstones=1:" in result for node in stats.values() for result in node.values())
 
 
+async def test_live_multinode_discovery_and_top_k(live_cluster_stores):
+    sync_store, async_store = live_cluster_stores
+    sync_info = (await asyncio.to_thread(sync_store._sync_session)).info()
+    try:
+        async_info = (await async_store._async_session()).info()
+        sync_nodes = await asyncio.to_thread(sync_info.info_on_all_nodes, "build")
+        async_nodes = await async_info.info_on_all_nodes("build")
+        assert len(sync_nodes) >= 2, f"Sync client reached fewer than two Aerospike nodes: {sync_nodes}"
+        assert sync_nodes.keys() == async_nodes.keys(), f"Clients reached different nodes: {sync_nodes}, {async_nodes}"
+        assert all(details.get("build") for nodes in (sync_nodes, async_nodes) for details in nodes.values())
+
+        docs = [Document(id=str(i), embedding=[1.0, float(i), 0.0]) for i in range(1, 65)]
+        sync_ids = [doc.id for doc in docs[::2]]
+        async_ids = [doc.id for doc in docs[1::2]]
+        remaining = sync_ids + async_ids
+        try:
+            assert await asyncio.to_thread(sync_store.write_documents, docs[::2]) == len(sync_ids)
+            assert await async_store.write_documents_async(docs[1::2]) == len(async_ids)
+            assert await asyncio.to_thread(sync_store.count_documents) == len(docs)
+            assert await async_store.count_documents_async() == len(docs)
+            assert sorted(await asyncio.to_thread(sync_store.filter_documents), key=lambda doc: int(doc.id)) == docs
+            assert sorted(await async_store.filter_documents_async(), key=lambda doc: int(doc.id)) == docs
+
+            sets = await async_info.sets_per_node(async_store.namespace)
+            counts = {
+                node: next((detail.objects for detail in details if detail.name == async_store.set_name), 0)
+                for node, details in sets.items()
+            }
+            assert sum(counts.values()) == len(docs) and sum(count > 0 for count in counts.values()) >= 2, counts
+
+            sync_retriever = AerospikeEmbeddingRetriever(document_store=sync_store, top_k=5)
+            async_retriever = AerospikeEmbeddingRetriever(document_store=async_store, top_k=5)
+            query = [1.0, 0.0, 0.0]
+            sync_result = await asyncio.to_thread(sync_retriever.run, query_embedding=query)
+            async_result = await async_retriever.run_async(query_embedding=query)
+            assert [doc.id for doc in sync_result["documents"]] == ["1", "2", "3", "4", "5"]
+            assert async_result == sync_result
+
+            await async_store.delete_documents_async(sync_ids)
+            remaining = async_ids
+            assert await asyncio.to_thread(sync_store.count_documents) == len(async_ids)
+            await asyncio.to_thread(sync_store.delete_documents, async_ids)
+            remaining = []
+            assert await async_store.count_documents_async() == 0
+        finally:
+            if remaining:
+                await asyncio.to_thread(sync_store.delete_documents, remaining)
+    finally:
+        await async_store.close_async()
+
+
 @pytest.mark.parametrize("scale", [1e-300, 1e300])
 async def test_async_extreme_cosine_vectors(async_store, scale):
     docs = [
